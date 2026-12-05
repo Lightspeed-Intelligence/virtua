@@ -1,0 +1,22 @@
+name: tipsy-lib
+
+# lib/ is committed so that the package can be installed from git without building it.
+# Check that it is the build of the sources.
+on:
+  pull_request:
+  push:
+    branches:
+      - "tipsy/**"
+
+jobs:
+  lib:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "lts/*"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run build:tipsy
+      - run: git status --porcelain lib && test -z "$(git status --porcelain lib)"

@@ -193,10 +193,10 @@ export const createScrollObserver = (
       store._setFollowing(true, "end");
     }
   };
-  const scheduleScrollEnd = () => {
+  const scheduleScrollEnd = (delay = opts._scrollEndDelay) => {
     cancelScrollEnd();
     quietFrames = 0;
-    scrollEndTimer = timeout(onScrollEnd, opts._scrollEndDelay);
+    scrollEndTimer = timeout(onScrollEnd, delay);
   };
 
   const markUserScroll = () => {
@@ -266,7 +266,20 @@ export const createScrollObserver = (
     }
     store.$update(ACTION_SCROLL, offset);
 
-    scheduleScrollEnd();
+    if (
+      opts._deferOnGesture &&
+      !touching &&
+      !wheeling &&
+      store.$isFollowing() &&
+      store.$isUserScrolling() &&
+      getMaxScrollOffset() - offset <= 1
+    ) {
+      // A user scroll reached the end with no finger on it: no momentum is left to break, only the bounce.
+      // Wait for the quiet frames only, not to keep the end that grows meanwhile unpinned for the whole delay.
+      scheduleScrollEnd(0);
+    } else {
+      scheduleScrollEnd();
+    }
   };
 
   // Infer scroll state also from wheel events

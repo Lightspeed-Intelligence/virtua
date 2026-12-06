@@ -339,6 +339,62 @@ describe("deferDuring gesture (iOS WebKit)", () => {
     viewport.dispatchEvent(new Event("touchend", { bubbles: true }));
   });
 
+  it("pins soon after a fling lands at the end, without waiting for the whole scroll end delay", async () => {
+    const heights = range(40, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(<Chat heights={heights} handle={handle} />);
+    const { viewport, container } = await getVirtualizer(root);
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+    await delay(600);
+
+    // Fling up, then back down: the momentum lands at the end after the finger has left
+    viewport.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    viewport.dispatchEvent(new Event("touchmove", { bubbles: true }));
+    viewport.scrollTop -= 300;
+    await frames(2);
+    viewport.dispatchEvent(new Event("touchend", { bubbles: true }));
+    viewport.scrollTop = viewport.scrollHeight;
+    await frames(1);
+    expect(handle.current!.isUserScrolling).toBe(true);
+
+    // The end grows while the bounce settles
+    const start = performance.now();
+    heights[heights.length - 1]! += 50;
+    rerender(root, <Chat heights={[...heights]} handle={handle} />);
+    await expect
+      .poll(
+        () =>
+          Math.abs(gapAtEnd(viewport, container)) <= 1 &&
+          !handle.current!.isUserScrolling,
+        { interval: 10, timeout: 3000 },
+      )
+      .toBe(true);
+    // The scroll end delay is 400ms
+    expect(performance.now() - start).toBeLessThan(250);
+  });
+
+  it("waits the whole scroll end delay for a fling that stops short of the end", async () => {
+    const heights = range(40, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(<Chat heights={heights} handle={handle} />);
+    const { viewport, container } = await getVirtualizer(root);
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+    await delay(600);
+
+    viewport.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    viewport.dispatchEvent(new Event("touchmove", { bubbles: true }));
+    viewport.scrollTop -= 300;
+    await frames(2);
+    viewport.dispatchEvent(new Event("touchend", { bubbles: true }));
+    viewport.scrollTop += 200; // the momentum stops 100px short of the end
+    await delay(250);
+    // Momentum may still be going on: nothing is written yet
+    expect(handle.current!.isUserScrolling).toBe(true);
+    await expect
+      .poll(() => handle.current!.isUserScrolling, { timeout: 3000 })
+      .toBe(false);
+  });
+
   it("defers in any scroll with deferDuring scrolling (upstream behavior)", async () => {
     const heights = range(60, () => 60);
     const handle = createRef<VirtualizerHandle>();

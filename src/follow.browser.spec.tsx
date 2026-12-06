@@ -373,6 +373,67 @@ describe("deferDuring gesture (iOS WebKit)", () => {
     expect(performance.now() - start).toBeLessThan(250);
   });
 
+  it("keeps following when the end grows past the offset while it bounces back from past the end", async () => {
+    const heights = range(40, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const changes: [boolean, string][] = [];
+    const onChange = (on: boolean, reason: string) =>
+      changes.push([on, reason]);
+    const chat = () => (
+      <Chat
+        heights={[...heights]}
+        handle={handle}
+        onFollowEndChange={onChange}
+      />
+    );
+    const root = render(chat());
+    const { viewport, container } = await getVirtualizer(root);
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+    await delay(600);
+    const max = viewport.scrollHeight - viewport.clientHeight;
+
+    // A fling lands at the end after the finger has left. While it bounces, iOS WebKit reports offsets past the end.
+    viewport.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    viewport.dispatchEvent(new Event("touchmove", { bubbles: true }));
+    viewport.dispatchEvent(new Event("touchend", { bubbles: true }));
+    const real = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      "scrollTop",
+    )!;
+    let reported = max + 20;
+    Object.defineProperty(viewport, "scrollTop", {
+      configurable: true,
+      get: () => reported,
+      set: (v: number) => real.set!.call(viewport, v),
+    });
+    try {
+      viewport.dispatchEvent(new Event("scroll"));
+      await nextFrame();
+      // The end grows by 30px while the offset comes back: from then on it is below the end and going up
+      heights[heights.length - 1]! += 30;
+      rerender(root, chat());
+      for (let i = 0; i < 20; i++) {
+        reported--;
+        viewport.dispatchEvent(new Event("scroll"));
+        await nextFrame();
+      }
+      expect(viewport.scrollHeight - viewport.clientHeight).toBe(max + 30);
+      expect(handle.current!.isFollowingEnd).toBe(true);
+    } finally {
+      delete (viewport as { scrollTop?: number }).scrollTop;
+    }
+    // Pinned to the new end once the bounce has settled
+    await expect
+      .poll(
+        () =>
+          Math.abs(gapAtEnd(viewport, container)) <= 1 &&
+          !handle.current!.isUserScrolling,
+        { interval: 10, timeout: 3000 },
+      )
+      .toBe(true);
+    expect(changes.filter(([on]) => !on)).toEqual([]);
+  });
+
   it("waits the whole scroll end delay for a fling that stops short of the end", async () => {
     const heights = range(40, () => 60);
     const handle = createRef<VirtualizerHandle>();

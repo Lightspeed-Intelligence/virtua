@@ -82,6 +82,8 @@ export const createScrollObserver = (
   // The offset our own last write is expected to land on, to tell its scroll event from others
   let expectedOffset: number | undefined;
   let lastOffset = 0;
+  // The offset went past the end with no finger on it (the bounce at the end in iOS WebKit), until the scroll ends
+  let bouncingAtEnd = false;
 
   let scrollEndTimer: ReturnType<typeof timeout> | undefined;
   let scrollEndFrame = 0;
@@ -181,7 +183,7 @@ export const createScrollObserver = (
       return;
     }
 
-    justTouchEnded = false;
+    justTouchEnded = bouncingAtEnd = false;
     const wasUserScrolling = store.$isUserScrolling();
 
     store.$update(ACTION_SCROLL_END);
@@ -252,11 +254,19 @@ export const createScrollObserver = (
 
     // Decide following before the store renders the range for this offset
     if (opts._followEnd && !store.$isManualScrolling()) {
+      if (!touching && offset > getMaxScrollOffset()) {
+        bouncingAtEnd = true;
+      }
       if (isAtEnd()) {
         if (!store.$isFollowing()) {
           store._setFollowing(true, "end");
         }
-      } else if (delta < 0 && store.$isFollowing()) {
+      } else if (
+        delta < 0 &&
+        store.$isFollowing() &&
+        // Coming back from past the end is not a scroll up, even if the end has grown past the offset meanwhile
+        !bouncingAtEnd
+      ) {
         store._setFollowing(false, isUserGesture ? "gesture" : "native");
       }
     }
@@ -272,7 +282,7 @@ export const createScrollObserver = (
       !wheeling &&
       store.$isFollowing() &&
       store.$isUserScrolling() &&
-      getMaxScrollOffset() - offset <= 1
+      (bouncingAtEnd || getMaxScrollOffset() - offset <= 1)
     ) {
       // A user scroll reached the end with no finger on it: no momentum is left to break, only the bounce.
       // Wait for the quiet frames only, not to keep the end that grows meanwhile unpinned for the whole delay.
@@ -291,6 +301,7 @@ export const createScrollObserver = (
     }
     cancelManualScroll();
     lastInputTime = now();
+    bouncingAtEnd = false;
 
     if (
       wheeling ||
@@ -340,7 +351,7 @@ export const createScrollObserver = (
   const onTouchStart = (e: Event) => {
     touching = true;
     lastTouchTime = now();
-    justTouchEnded = stillMomentumScrolling = false;
+    justTouchEnded = stillMomentumScrolling = bouncingAtEnd = false;
     cancelManualScroll();
 
     // A touch event is dispatched to the node where the touch started, even after the node is removed from the document.

@@ -1,6 +1,6 @@
 {
   "name": "virtua",
-  "version": "0.53.3",
+  "version": "0.53.3-tipsy.3",
   "description": "A zero-config, fast and small virtual list, grid and masonry component for React, Vue, Solid, Svelte and Angular.",
   "main": "lib/index.cjs",
   "module": "lib/index.js",
@@ -12,26 +12,6 @@
       "types": "./lib/index.d.ts",
       "require": "./lib/index.cjs",
       "default": "./lib/index.js"
-    },
-    "./vue": {
-      "types": "./lib/vue/index.d.ts",
-      "require": "./lib/vue/index.cjs",
-      "default": "./lib/vue/index.js"
-    },
-    "./solid": {
-      "types": "./lib/solid/index.d.ts",
-      "solid": "./lib/solid/index.jsx",
-      "require": "./lib/solid/index.cjs",
-      "default": "./lib/solid/index.js"
-    },
-    "./svelte": {
-      "types": "./lib/svelte/index.d.ts",
-      "svelte": "./lib/svelte/index.js",
-      "default": "./lib/svelte/index.js"
-    },
-    "./angular": {
-      "types": "./lib/angular/index.d.ts",
-      "default": "./lib/angular/index.js"
     },
     "./unstable_core": {
       "types": "./lib/core/index.d.ts",
@@ -45,6 +25,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "rimraf lib && vite build -c vite.build.config.ts -m react && vite build -c vite.build.config.ts -m vue && vite build -c vite.build.config.ts -m solid && vite build -c vite.build.config.ts -m solid-ssr && vite build -c vite.build.config.ts -m core && vite build -c vite.build.config.ts -m svelte && vite build -c vite.build.config.ts -m angular && ngc -p tsconfig.angular.build.json && node scripts/copy-angular-dts.js",
+    "build:tipsy": "rimraf lib && vite build -c vite.build.config.ts -m react && vite build -c vite.build.config.ts -m core",
     "tsc": "tsc -p . --noEmit",
     "test": "vitest run --project=unit --project=react --project=vue --project=solid --project=svelte --project=angular",
     "test:browser": "vitest run --project=\"browser-*\"",

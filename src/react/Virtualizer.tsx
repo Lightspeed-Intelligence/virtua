@@ -19,12 +19,14 @@ import {
   UPDATE_SIZE_EVENT,
   getScrollSize,
   ACTION_START_OFFSET_CHANGE,
+  ACTION_START_MARGIN_CHANGE,
   createContainerDriver,
   scrollTo,
   scrollBy,
   scrollToIndex,
   type CacheSnapshot,
   type ScrollToIndexOpts,
+  type FollowEndReason,
   microtask,
   sort,
 } from "../core/index.js";
@@ -91,6 +93,22 @@ export interface VirtualizerHandle {
    * @param offset offset from current position
    */
   scrollBy(offset: number): void;
+  /**
+   * Scroll to the end and keep following it. Requires {@link VirtualizerProps.followEnd}.
+   */
+  scrollToEnd(opts?: { smooth?: boolean }): void;
+  /**
+   * Whether the end is being followed. See {@link VirtualizerProps.followEnd}.
+   */
+  readonly isFollowingEnd: boolean;
+  /**
+   * Whether the user is scrolling now (a touch, its momentum, a wheel, a scrollbar drag), as opposed to an imperative or programmatic scroll.
+   */
+  readonly isUserScrolling: boolean;
+  /**
+   * Size changes above the viewport whose scroll compensation is deferred until the user's scroll ends (iOS WebKit).
+   */
+  readonly pendingJump: number;
 }
 
 /**
@@ -174,6 +192,42 @@ export interface VirtualizerProps<T = unknown> {
    * Callback invoked when the size of the viewport or the items changes.
    */
   onResize?: () => void;
+  /**
+   * If true, the end of the list is kept at the end of the viewport while the viewport is at the end, like a chat log:
+   * when items are added or resized, and when the viewport is resized, the virtualizer scrolls to the end by itself.
+   * Following stops when the user scrolls away from the end and starts again when the viewport reaches the end,
+   * or with {@link VirtualizerHandle.scrollToEnd}. It starts following on mount.
+   */
+  followEnd?: boolean;
+  /**
+   * Distance from the end in pixels that still counts as being at the end, for {@link VirtualizerProps.followEnd}.
+   * @defaultValue 0
+   */
+  followEndThreshold?: number;
+  /**
+   * Callback invoked when following the end starts or stops.
+   */
+  onFollowEndChange?: (following: boolean, reason: FollowEndReason) => void;
+  /**
+   * When to defer the scroll compensation of resized items in iOS WebKit, where writing the scroll position stops scrolling.
+   * - `scrolling`: during any scroll
+   * - `gesture`: only during a scroll by the user (a touch with its momentum, a wheel, a scrollbar drag). Scrolls written by the app are compensated at once.
+   * @defaultValue "scrolling"
+   */
+  deferDuring?: "scrolling" | "gesture";
+  /**
+   * Time in milliseconds without scroll events before the scroll is considered ended.
+   * @defaultValue 150
+   */
+  scrollEndDelay?: number;
+  /**
+   * If true, a change of {@link VirtualizerProps.startMargin} keeps the visible items where they are (or the end, while following the end).
+   */
+  anchorStartMargin?: boolean;
+  /**
+   * Callback for diagnostics of the scroll handling.
+   */
+  onDiagnostic?: (type: string, data: Record<string, unknown>) => void;
 }
 
 /**
@@ -201,6 +255,13 @@ export const Virtualizer = /*#__PURE__*/ forwardRef<
       onScroll: onScrollProp,
       onScrollEnd: onScrollEndProp,
       onResize: onResizeProp,
+      followEnd,
+      followEndThreshold = 0,
+      onFollowEndChange,
+      deferDuring,
+      scrollEndDelay = 150,
+      anchorStartMargin,
+      onDiagnostic,
     },
     ref,
   ): ReactElement => {
@@ -219,6 +280,8 @@ export const Virtualizer = /*#__PURE__*/ forwardRef<
     const onScroll = useLatestRef(onScrollProp);
     const onScrollEnd = useLatestRef(onScrollEndProp);
     const onResize = useLatestRef(onResizeProp);
+    const onFollowEnd = useLatestRef(onFollowEndChange);
+    const onDiag = useLatestRef(onDiagnostic);
 
     const [store, layout, driver, isHorizontal] = useStatic(() => {
       const _isHorizontal = !!horizontalProp;
@@ -232,12 +295,29 @@ export const Virtualizer = /*#__PURE__*/ forwardRef<
       ];
     });
 
+    const opts = store._opts;
+    const isGestureDefer = deferDuring === "gesture";
+    opts._deferOnGesture = isGestureDefer;
+    opts._followEnd = !!followEnd;
+    opts._followThreshold = followEndThreshold;
+    opts._scrollEndDelay = scrollEndDelay;
+    opts._onFollow = (on, reason) =>
+      onFollowEnd[refKey] && onFollowEnd[refKey](on, reason);
+    opts._diag = onDiagnostic
+      ? (type, data) => onDiag[refKey] && onDiag[refKey](type, data)
+      : null;
+
     // The elements length and cached items length are different just after element is added/removed.
     if (count !== store.$getItemsLength()) {
       store.$update(ACTION_ITEMS_LENGTH_CHANGE, [count, shift]);
     }
     if (startMargin !== store.$getStartSpacerSize()) {
-      store.$update(ACTION_START_OFFSET_CHANGE, startMargin);
+      store.$update(
+        anchorStartMargin
+          ? ACTION_START_MARGIN_CHANGE
+          : ACTION_START_OFFSET_CHANGE,
+        startMargin,
+      );
     }
 
     const [stateVersion, rerender] = useReducer(
@@ -247,7 +327,10 @@ export const Virtualizer = /*#__PURE__*/ forwardRef<
     );
 
     const isScrolling = store.$isScrolling();
-    const totalSize = store.$getTotalSize();
+    // While jumps are deferred, the items above are painted above their positions. Shrink the container by the same amount
+    // so that its end stays at the end of the last item, instead of leaving a gap after it.
+    const totalSize =
+      store.$getTotalSize() - (isGestureDefer ? store.$getPendingJump() : 0);
 
     const items: ReactElement[] = [];
 
@@ -308,6 +391,26 @@ export const Virtualizer = /*#__PURE__*/ forwardRef<
       };
     }, []);
 
+    // Start following when followEnd is set on mount. When it is set later, follow only if the viewport is at the end.
+    const followMounted = useRef(false);
+    useIsomorphicLayoutEffect(() => {
+      if (!followEnd) {
+        store._setFollowing(false, "api");
+      } else if (!followMounted[refKey]) {
+        store._setFollowing(true, "api");
+      } else {
+        const viewport = scrollRef
+          ? scrollRef[refKey]
+          : containerRef[refKey]?.parentElement;
+        const atEnd =
+          !!viewport &&
+          viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <=
+            followEndThreshold + 1;
+        store._setFollowing(atEnd, "api");
+      }
+      followMounted[refKey] = true;
+    }, [!!followEnd]);
+
     useIsomorphicLayoutEffect(() => {
       driver.$effect();
     }, [stateVersion]);
@@ -334,6 +437,16 @@ export const Virtualizer = /*#__PURE__*/ forwardRef<
           scrollToIndex(driver, store, index, opts),
         scrollTo: (offset) => scrollTo(driver, offset),
         scrollBy: (offset) => scrollBy(driver, store, offset),
+        scrollToEnd: (opts) => driver.$scrollToEnd(opts && opts.smooth),
+        get isFollowingEnd() {
+          return store.$isFollowing();
+        },
+        get isUserScrolling() {
+          return store.$isUserScrolling();
+        },
+        get pendingJump() {
+          return store.$getPendingJump();
+        },
       };
     }, []);
 

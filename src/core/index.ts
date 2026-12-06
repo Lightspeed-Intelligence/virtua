@@ -2,6 +2,7 @@ export {
   ACTION_ITEMS_LENGTH_CHANGE,
   ACTION_RELAYOUT,
   ACTION_START_OFFSET_CHANGE,
+  ACTION_START_MARGIN_CHANGE,
   UPDATE_VIRTUAL_STATE,
   UPDATE_SCROLL_END_EVENT,
   UPDATE_SIZE_EVENT,
@@ -10,6 +11,7 @@ export {
   type VirtualStore,
   getScrollSize,
   type StateVersion,
+  type FollowEndReason,
 } from "./store.js";
 export type { Layout } from "./layouts/types.js";
 export { createListLayout } from "./layouts/list.js";

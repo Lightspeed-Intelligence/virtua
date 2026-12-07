@@ -24,6 +24,7 @@ interface DriverBase {
 export interface Driver extends DriverBase {
   $observeItem(el: HTMLElement, index: number): () => void;
   $scroll(getTargetOffset: () => number, smooth?: boolean): void;
+  $scrollToEnd(smooth?: boolean): void;
   $getBaseOffset(): number;
 }
 
@@ -123,6 +124,11 @@ export const createContainerDriver = (
       // https://github.com/inokawa/virtua/pull/750
       if (await initialized[0]) {
         scrollObserver!._scroll(getTargetOffset, smooth);
+      }
+    },
+    async $scrollToEnd(smooth) {
+      if (await initialized[0]) {
+        scrollObserver!._scrollToEnd(smooth);
       }
     },
     $effect() {
@@ -269,6 +275,11 @@ export const createWindowDriver = (
       // https://github.com/inokawa/virtua/pull/750
       if (await initialized[0]) {
         scrollObserver!._scroll(getTargetOffset, smooth);
+      }
+    },
+    async $scrollToEnd(smooth) {
+      if (await initialized[0]) {
+        scrollObserver!._scrollToEnd(smooth);
       }
     },
     $effect() {

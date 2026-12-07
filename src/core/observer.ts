@@ -10,9 +10,13 @@ import {
   ACTION_START_OFFSET_CHANGE,
   ACTION_MANUAL_SCROLL,
   ACTION_BEFORE_MANUAL_SMOOTH_SCROLL,
+  ACTION_CANCEL_MANUAL,
+  ACTION_USER_SCROLL,
+  ACTION_SYNC_OFFSET,
+  ACTION_PIN,
   UPDATE_SIZE_EVENT,
 } from "./store.js";
-import { cancelTimeout, microtask, timeout } from "./utils.js";
+import { abs, cancelTimeout, max, microtask, timeout } from "./utils.js";
 
 /**
  * @internal
@@ -39,6 +43,21 @@ export const createResizeObserver = (cb: ResizeObserverCallback) => {
   };
 };
 
+// With deferOnGesture, a touch that reports no touch event for this long is assumed to be lost.
+// The end of a touch is also caught on its target now, so this is only a last resort: a write under a resting finger is reverted in iOS WebKit.
+const STALE_TOUCH_MS = 3000;
+// Scroll events within this time after a wheel, a touch, a scrollbar drag or a scroll key belong to the user's scroll
+const USER_INPUT_MS = 1000;
+const SCROLL_KEYS = [
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+];
+
 /**
  * @internal
  */
@@ -52,17 +71,39 @@ export const createScrollObserver = (
   getStartOffset?: () => number,
 ) => {
   let lastScrollTime = 0;
+  let lastTouchTime = 0;
+  let lastInputTime = 0;
+  let pointerDown = false;
   let wheeling = false;
   let touching = false;
   let justTouchEnded = false;
   let stillMomentumScrolling = false;
   let cancelScroll: (() => void) | undefined;
+  // The offset our own last write is expected to land on, to tell its scroll event from others
+  let expectedOffset: number | undefined;
+  let lastOffset = 0;
+  // The offset went past the end with no finger on it (the bounce at the end in iOS WebKit), until the scroll ends
+  let bouncingAtEnd = false;
+  // The offset a smooth scrollToEnd runs to
+  let smoothEndTarget: number | undefined;
 
   let scrollEndTimer: ReturnType<typeof timeout> | undefined;
+  let scrollEndFrame = 0;
+  let quietFrames = 0;
+  let scrollEndPending = false;
+
+  const opts = store._opts;
+  opts._isTouching = () => touching;
+  const doc = scroller.ownerDocument;
+  const win = doc && doc.defaultView;
 
   const now = Date.now;
   const scrollOffsetKey = isHorizontal ? "scrollLeft" : "scrollTop";
   const scrollToKey = isHorizontal ? "left" : "top";
+
+  const diag = (type: string, data: Record<string, unknown> = {}) => {
+    opts._diag && opts._diag(type, data);
+  };
 
   /**
    * scrollTop/scrollLeft can be negative value under certain styles.
@@ -82,6 +123,18 @@ export const createScrollObserver = (
   const getScrollOffset = () =>
     normalizeScrollOffset(scroller[scrollOffsetKey]);
 
+  // The end of the scrollable area, including the content around the virtualizer
+  const getMaxScrollOffset = () =>
+    max(
+      0,
+      isHorizontal
+        ? scroller.scrollWidth - scroller.clientWidth
+        : scroller.scrollHeight - scroller.clientHeight,
+    );
+
+  const isAtEnd = () =>
+    getMaxScrollOffset() - getScrollOffset() <= opts._followThreshold + 1;
+
   // The given offset will be clamped by browser
   // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
   const scrollTo = (offset: number, smooth?: boolean) => {
@@ -91,49 +144,195 @@ export const createScrollObserver = (
     });
   };
 
+  // Our write moves the reference of the next scroll's direction, even if its event is coalesced with a scroll by the user
+  const afterWrite = (from: number) => {
+    const to = getScrollOffset();
+    lastOffset = to;
+    // A write that did not move the position dispatches no scroll event
+    expectedOffset = abs(to - from) < 1 ? undefined : to;
+    store.$update(ACTION_SYNC_OFFSET, to);
+    if (store.$isShifting() && !scrollEndPending) {
+      // Shifting ends at scroll end, and the scroll event of our write (if any) neither starts nor extends a scroll.
+      // Without this, a shift applied while nobody scrolls would last until the next scroll, keeping every resize as a jump.
+      scheduleScrollEnd();
+    }
+  };
+
+  const isTouchStale = () =>
+    opts._deferOnGesture && touching && now() - lastTouchTime > STALE_TOUCH_MS;
+
+  const cancelScrollEnd = () => {
+    cancelTimeout(scrollEndTimer);
+    win && win.cancelAnimationFrame(scrollEndFrame);
+  };
+
   // Debounce scroll end detection
   const onScrollEnd = () => {
-    if (wheeling || touching) {
+    if (wheeling || (touching && !isTouchStale())) {
       wheeling = false;
 
       // Wait while wheeling or touching
+      diag("scroll_end_rearm", { touching });
       scheduleScrollEnd();
       return;
     }
+    if (touching) {
+      // The end of this touch was lost
+      touching = false;
+      diag("stale_touch");
+    }
+    if (opts._deferOnGesture && quietFrames < 2 && win && !doc.hidden) {
+      // Scroll events are dispatched in the rendering update, before its animation frame callbacks.
+      // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+      // While the main thread is busy, a scroll running off the main thread (e.g. momentum scrolling in iOS) goes on and its events wait,
+      // so the timer may fire in the middle of the scroll, before them.
+      // https://github.com/inokawa/virtua/pull/1067
+      quietFrames++;
+      scrollEndFrame = win.requestAnimationFrame(onScrollEnd);
+      return;
+    }
 
-    justTouchEnded = false;
+    justTouchEnded = bouncingAtEnd = scrollEndPending = false;
+    smoothEndTarget = undefined;
+    const wasUserScrolling = store.$isUserScrolling();
 
     store.$update(ACTION_SCROLL_END);
+
+    if (wasUserScrolling) {
+      diag("gesture_end");
+    }
+    if (opts._followEnd && !store.$isFollowing() && isAtEnd()) {
+      store._setFollowing(true, "end");
+    }
   };
-  const scheduleScrollEnd = () => {
-    cancelTimeout(scrollEndTimer);
-    scrollEndTimer = timeout(onScrollEnd, 150);
+  const scheduleScrollEnd = (delay = opts._scrollEndDelay) => {
+    cancelScrollEnd();
+    quietFrames = 0;
+    scrollEndPending = true;
+    scrollEndTimer = timeout(onScrollEnd, delay);
+  };
+
+  const markUserScroll = () => {
+    if (!store.$isUserScrolling()) {
+      diag("gesture_start");
+    }
+    store.$update(ACTION_USER_SCROLL);
+  };
+
+  // The user takes over an imperative scroll
+  const cancelManualScroll = () => {
+    smoothEndTarget = undefined;
+    if (cancelScroll) {
+      cancelScroll();
+    }
+    if (store.$isManualScrolling()) {
+      diag("manual_cancel");
+      store.$update(ACTION_CANCEL_MANUAL);
+    }
   };
 
   const onScroll = () => {
     lastScrollTime = now();
+    const offset = getScrollOffset();
+    const delta = offset - lastOffset;
+    lastOffset = offset;
+
+    // The scroll event of our own write
+    const isEcho = expectedOffset != null && abs(offset - expectedOffset) < 1;
+    expectedOffset = undefined;
+    if (isEcho) {
+      // The store has taken the offset at the write. It neither starts nor extends a scroll.
+      diag("echo", { offset });
+      if (store.$isUserScrolling()) {
+        scheduleScrollEnd();
+      }
+      return;
+    }
 
     if (justTouchEnded) {
       stillMomentumScrolling = true;
     }
 
+    const isUserGesture =
+      touching ||
+      justTouchEnded ||
+      wheeling ||
+      pointerDown ||
+      lastScrollTime - lastInputTime < USER_INPUT_MS ||
+      // A drag that starts on an iframe (another document) reports no input here, but its momentum is stopped by a write all the same.
+      // So in iOS WebKit, a native scroll we did not write is taken as the user's, unless it is the browser clamping the offset at the end.
+      // Positions should be written through the handle, which is not taken for the user's.
+      (opts._deferOnGesture &&
+        isIOSWebKit() &&
+        !store.$isManualScrolling() &&
+        getMaxScrollOffset() - offset > 1);
+
+    if (opts._deferOnGesture && isUserGesture) {
+      markUserScroll();
+    }
+
+    // Decide following before the store renders the range for this offset
+    if (opts._followEnd && !store.$isManualScrolling()) {
+      if (!touching && offset > getMaxScrollOffset()) {
+        bouncingAtEnd = true;
+      }
+      if (isAtEnd()) {
+        if (!store.$isFollowing()) {
+          store._setFollowing(true, "end");
+        }
+      } else if (
+        delta < 0 &&
+        store.$isFollowing() &&
+        // Coming back from past the end is not a scroll up, even if the end has grown past the offset meanwhile
+        !bouncingAtEnd
+      ) {
+        store._setFollowing(false, isUserGesture ? "gesture" : "native");
+      }
+    }
+
     if (getStartOffset) {
       store.$update(ACTION_START_OFFSET_CHANGE, getStartOffset());
     }
-    store.$update(ACTION_SCROLL, getScrollOffset());
+    store.$update(ACTION_SCROLL, offset);
 
-    scheduleScrollEnd();
+    if (
+      (smoothEndTarget != null &&
+        store.$isManualScrolling() &&
+        offset >= smoothEndTarget - 1) ||
+      (opts._deferOnGesture &&
+        !touching &&
+        !wheeling &&
+        store.$isUserScrolling() &&
+        ((store.$isFollowing() &&
+          (bouncingAtEnd || getMaxScrollOffset() - offset <= 1)) ||
+          // Back at the start after the bounce, the items prepended meanwhile wait drawn above the viewport,
+          // where they cannot be scrolled to until the scroll ends. Not while the offset is still past the start:
+          // a write there would stop the bounce.
+          (offset >= 0 && offset < 1)))
+    ) {
+      // A smooth scrollToEnd arrived, or a user scroll reached an edge with no finger on it: no momentum is left to break, only the bounce.
+      // Wait for the quiet frames only, not to keep the end that grows meanwhile unpinned, or the items above unreachable, for the whole delay.
+      scheduleScrollEnd(0);
+    } else {
+      scheduleScrollEnd();
+    }
   };
 
   // Infer scroll state also from wheel events
   // Sometimes scroll events do not fire when frame dropped even if the visual have been already scrolled
   const onWheel = ((e: WheelEvent) => {
+    if (e.ctrlKey) {
+      // Probably a pinch-to-zoom gesture
+      return;
+    }
+    cancelManualScroll();
+    lastInputTime = now();
+    bouncingAtEnd = false;
+
     if (
       wheeling ||
       // Scroll start should be detected with scroll event
-      !store.$isScrolling() ||
-      // Probably a pinch-to-zoom gesture
-      e.ctrlKey
+      !store.$isScrolling()
     ) {
       return;
     }
@@ -152,36 +351,134 @@ export const createScrollObserver = (
     }
   }) as (e: Event) => void; // FIXME type error. why only here?
 
-  const onTouchStart = () => {
-    touching = true;
-    justTouchEnded = stillMomentumScrolling = false;
-  };
-  const onTouchEnd = () => {
+  const onTouchEnd = (e?: Event) => {
+    lastTouchTime = lastInputTime = now();
+    const rest = e ? (e as TouchEvent).touches : undefined;
+    if (rest && rest.length) {
+      // Other fingers are still on the screen
+      return;
+    }
+    if (!touching) return;
     touching = false;
     if (isIOSWebKit()) {
       justTouchEnded = true;
+    }
+    if (opts._deferOnGesture) {
+      if (store.$isUserScrolling()) {
+        // Jumps and pins deferred during the drag are applied at scroll end, after its momentum
+        scheduleScrollEnd();
+      } else {
+        // A tap does not scroll: apply what waited for the finger now
+        justTouchEnded = false;
+        store.$update(ACTION_PIN);
+      }
+    }
+  };
+  const onTouchStart = (e: Event) => {
+    touching = true;
+    lastTouchTime = now();
+    justTouchEnded = stillMomentumScrolling = bouncingAtEnd = false;
+    cancelManualScroll();
+
+    // A touch event is dispatched to the node where the touch started, even after the node is removed from the document.
+    // Then touchend never bubbles up to the viewport, and the touch would look endless.
+    // https://developer.mozilla.org/en-US/docs/Web/API/Touch/target
+    const target = e.target;
+    if (target && target !== viewport && (target as Node).addEventListener) {
+      const onTargetEnd = (end: Event) => {
+        target.removeEventListener("touchend", onTargetEnd);
+        target.removeEventListener("touchcancel", onTargetEnd);
+        onTouchEnd(end);
+      };
+      target.addEventListener("touchend", onTargetEnd, { passive: true });
+      target.addEventListener("touchcancel", onTargetEnd, { passive: true });
+    }
+  };
+  const onTouchMove = () => {
+    lastTouchTime = now();
+    if (opts._deferOnGesture) {
+      markUserScroll();
+    }
+  };
+  const onHide = () => {
+    if (doc.hidden !== false) {
+      touching = wheeling = pointerDown = false;
+    }
+  };
+  // A drag of the scrollbar. A touch is followed by the touch events, and its pan ends with pointercancel, not pointerup.
+  const onPointerDown = (e: Event) => {
+    if (e.target === viewport && (e as PointerEvent).pointerType !== "touch") {
+      pointerDown = true;
+      cancelManualScroll();
+    }
+  };
+  const onPointerUp = () => {
+    if (pointerDown) {
+      pointerDown = false;
+      lastInputTime = now();
+    }
+  };
+  const onKeyDown = (e: Event) => {
+    if (SCROLL_KEYS.includes((e as KeyboardEvent).key)) {
+      lastInputTime = now();
     }
   };
 
   viewport.addEventListener("scroll", onScroll);
   viewport.addEventListener("wheel", onWheel, { passive: true });
   viewport.addEventListener("touchstart", onTouchStart, { passive: true });
+  viewport.addEventListener("touchmove", onTouchMove, { passive: true });
   viewport.addEventListener("touchend", onTouchEnd, { passive: true });
+  // https://github.com/inokawa/virtua/pull/1026
+  viewport.addEventListener("touchcancel", onTouchEnd, { passive: true });
+  viewport.addEventListener("pointerdown", onPointerDown, { passive: true });
+  viewport.addEventListener("keydown", onKeyDown, { passive: true });
+  if (win) {
+    win.addEventListener("pagehide", onHide);
+    win.addEventListener("pointerup", onPointerUp, { passive: true });
+    win.addEventListener("pointercancel", onPointerUp, { passive: true });
+    doc.addEventListener("visibilitychange", onHide);
+  }
+
+  lastOffset = getScrollOffset();
 
   return {
     _sync: onScroll,
     _dispose: () => {
+      opts._isTouching = undefined;
       viewport.removeEventListener("scroll", onScroll);
       viewport.removeEventListener("wheel", onWheel);
       viewport.removeEventListener("touchstart", onTouchStart);
+      viewport.removeEventListener("touchmove", onTouchMove);
       viewport.removeEventListener("touchend", onTouchEnd);
-      cancelTimeout(scrollEndTimer);
+      viewport.removeEventListener("touchcancel", onTouchEnd);
+      viewport.removeEventListener("pointerdown", onPointerDown);
+      viewport.removeEventListener("keydown", onKeyDown);
+      if (win) {
+        win.removeEventListener("pagehide", onHide);
+        win.removeEventListener("pointerup", onPointerUp);
+        win.removeEventListener("pointercancel", onPointerUp);
+        doc.removeEventListener("visibilitychange", onHide);
+      }
+      cancelScrollEnd();
     },
     _fixScrollJump: () => {
-      const [jump, shift] = store._flushJump();
+      const [jump, shift, pin] = store._flushJump();
+
+      if (pin) {
+        const from = getScrollOffset();
+        const to = getMaxScrollOffset();
+        if (abs(to - from) >= 1) {
+          scrollTo(to);
+          diag("pin", { from, to });
+        }
+        afterWrite(from);
+        return;
+      }
       if (!jump) return;
 
       if (stillMomentumScrolling && onMomentumJump) {
+        diag("momentum_hack", { jump });
         onMomentumJump();
       }
       stillMomentumScrolling = false;
@@ -192,6 +489,7 @@ export const createScrollObserver = (
         store.$getStartSpacerSize() +
         store.$getTotalSize() -
         store.$getViewportSize();
+      const before = getScrollOffset();
       if (to <= 0 || to >= end || from >= end) {
         // Use absolute position at the edges not to exceed scrollable bounds
         // https://github.com/inokawa/virtua/discussions/475
@@ -205,22 +503,56 @@ export const createScrollObserver = (
           behavior: "instant",
         });
       }
+      diag("flush", { jump, from, to });
+      if (opts._deferOnGesture) {
+        afterWrite(before);
+      } else {
+        lastOffset = getScrollOffset();
+      }
 
       if (shift) {
         // https://github.com/inokawa/virtua/issues/357
         cancelScroll && cancelScroll();
 
-        if (store.$getViewportSize() > store.$getTotalSize()) {
+        if (
+          // With deferOnGesture, the store has already taken the offset of this write. A scroll dispatched here would only
+          // set a direction, leaving the list scrolling with no scroll event to end it.
+          !opts._deferOnGesture &&
+          store.$getViewportSize() > store.$getTotalSize()
+        ) {
           // In this case applying jump may not cause scroll.
           // Current logic expects scroll event occurs after applying jump so we dispatch it manually.
           store.$update(ACTION_SCROLL, getScrollOffset());
         }
       }
     },
+    _isAtEnd: isAtEnd,
+    // Starts following the end. Without smooth, the end is pinned in the next render.
+    _scrollToEnd: (smooth?: boolean) => {
+      cancelManualScroll();
+      store._setFollowing(true, "api");
+      const from = getScrollOffset();
+      const to = getMaxScrollOffset();
+      if (smooth && abs(to - from) >= 1) {
+        // The DOM already supplies the end offset. Only scrollToIndex needs to mount and measure its destination.
+        store.$update(ACTION_MANUAL_SCROLL);
+        smoothEndTarget = to;
+        scrollTo(to, true);
+        // Smooth scrolling ends with a scroll end, which pins the end where it is by then
+        scheduleScrollEnd();
+      } else {
+        store.$update(ACTION_PIN);
+      }
+    },
     _scroll: (getTargetOffset: () => number, smooth?: boolean) => {
+      smoothEndTarget = undefined;
       if (cancelScroll) {
         // Cancel waiting scrollTo
         cancelScroll();
+      }
+      if (opts._followEnd) {
+        // Scrolling to a position stops following the end. It starts again if the scroll ends at the end.
+        store._setFollowing(false, "api");
       }
 
       let stopped: boolean | undefined;
@@ -229,10 +561,14 @@ export const createScrollObserver = (
 
       // Stopping is kept as a state, not delivered as an event, so it can never be missed by a race with measurement
       // https://github.com/inokawa/virtua/issues/715
-      const stop = (cancelScroll = () => {
+      const stop: () => void = (cancelScroll = () => {
         stopped = true;
         cancelTimeout(timerId);
         unsubscribe && unsubscribe();
+        // Not to cancel a finished scroll again by a later touch or wheel
+        if (cancelScroll === stop) {
+          cancelScroll = undefined;
+        }
       });
 
       // The scroll destination is not fixed until the items on the way are measured and the timing is not predictable
@@ -261,7 +597,9 @@ export const createScrollObserver = (
         }
 
         store.$update(ACTION_MANUAL_SCROLL);
-        scrollTo(getTargetOffset(), smooth);
+        const target = getTargetOffset();
+        diag("manual_scroll", { to: target, smooth: !!smooth });
+        scrollTo(target, smooth);
       };
 
       const start = () => {

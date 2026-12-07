@@ -25,6 +25,7 @@ const Chat = ({
   onFollowEndChange,
   startMargin,
   shift,
+  rowRef,
 }: {
   heights: number[];
   handle?: React.Ref<VirtualizerHandle>;
@@ -33,6 +34,7 @@ const Chat = ({
   onFollowEndChange?: (on: boolean, reason: string) => void;
   startMargin?: number;
   shift?: boolean;
+  rowRef?: React.Ref<HTMLDivElement>;
 }) => (
   <div style={{ height: VIEWPORT, overflowY: "auto" }}>
     {startMargin ? <div style={{ height: startMargin }} /> : null}
@@ -48,7 +50,7 @@ const Chat = ({
       onFollowEndChange={onFollowEndChange}
     >
       {(h, i) => (
-        <div key={i} style={{ height: h }}>
+        <div ref={rowRef} key={i} style={{ height: h }}>
           message-{i}
         </div>
       )}
@@ -82,6 +84,64 @@ const frames = async (n: number) => {
 };
 
 describe("followEnd", () => {
+  it.each(["mount", "instant scrollToEnd"])(
+    "keeps the mounted range bounded on %s",
+    async (action) => {
+      const rowHeight = 60;
+      const heights = range(200, () => rowHeight);
+      const handle = createRef<VirtualizerHandle>();
+      let mounted = 0;
+      let peak = 0;
+      let mountedFirstRow = false;
+      // Callback refs see every commit, including rows removed before paint.
+      const rowRef = (node: HTMLDivElement | null) => {
+        mounted += node ? 1 : -1;
+        peak = Math.max(peak, mounted);
+        if (node?.textContent === "message-0") mountedFirstRow = true;
+      };
+      const root = render(
+        <Chat heights={heights} handle={handle} rowRef={rowRef} />,
+      );
+      const { viewport, container } = await getVirtualizer(root);
+      await settle(viewport, heights);
+      if (action === "instant scrollToEnd") {
+        await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+        viewport.scrollTop = 0;
+        await expect.poll(() => handle.current!.isFollowingEnd).toBe(false);
+        await expect.poll(() => handle.current!.isUserScrolling).toBe(false);
+        peak = mounted;
+        handle.current!.scrollToEnd({ smooth: false });
+      }
+      await expect
+        .poll(() => viewport.scrollTop)
+        .toBe(heights.length * rowHeight - VIEWPORT);
+      expect(Math.abs(gapAtEnd(viewport, container))).toBeLessThanOrEqual(1);
+      expect(handle.current!.isFollowingEnd).toBe(true);
+      expect(peak).toBeLessThanOrEqual(3 * Math.ceil(VIEWPORT / rowHeight));
+      if (action === "mount") expect(mountedFirstRow).toBe(false);
+    },
+  );
+
+  it("keeps the visible rows mounted until a touch allows an instant pin", async () => {
+    const heights = range(200, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(<Chat heights={heights} handle={handle} />);
+    const { viewport, container } = await getVirtualizer(root);
+    await settle(viewport, heights);
+    viewport.scrollTop = 0;
+    await expect.poll(() => handle.current!.isFollowingEnd).toBe(false);
+    await expect.poll(() => handle.current!.isUserScrolling).toBe(false);
+    viewport.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    handle.current!.scrollToEnd();
+    await frames(2);
+    expect(viewport.scrollTop).toBe(0);
+    expect(container.firstElementChild?.textContent).toBe("message-0");
+    expect(container.children.length).toBeLessThanOrEqual(21);
+    viewport.dispatchEvent(new Event("touchend", { bubbles: true }));
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+    expect(container.lastElementChild?.textContent).toBe("message-199");
+  });
+
   it("keeps the end at the end of the viewport while the last item grows", async () => {
     const heights = range(30, () => 60);
     const root = render(<Chat heights={heights} />);

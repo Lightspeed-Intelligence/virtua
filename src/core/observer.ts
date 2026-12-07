@@ -93,6 +93,7 @@ export const createScrollObserver = (
   let scrollEndPending = false;
 
   const opts = store._opts;
+  opts._isTouching = () => touching;
   const doc = scroller.ownerDocument;
   const win = doc && doc.defaultView;
 
@@ -444,6 +445,7 @@ export const createScrollObserver = (
   return {
     _sync: onScroll,
     _dispose: () => {
+      opts._isTouching = undefined;
       viewport.removeEventListener("scroll", onScroll);
       viewport.removeEventListener("wheel", onWheel);
       viewport.removeEventListener("touchstart", onTouchStart);
@@ -461,10 +463,7 @@ export const createScrollObserver = (
       cancelScrollEnd();
     },
     _fixScrollJump: () => {
-      // Do not pull the content under a finger resting on it: a write while touching is reverted in iOS WebKit,
-      // and in others it would fight the drag that may be starting. It is pinned at the end of the touch.
-      const canPin = !touching;
-      const [jump, shift, pin] = store._flushJump(canPin);
+      const [jump, shift, pin] = store._flushJump();
 
       if (pin) {
         const from = getScrollOffset();

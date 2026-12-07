@@ -86,6 +86,8 @@ export type StoreOptions = {
   _followThreshold: number;
   /** Time in milliseconds without scroll events before the scroll is considered ended. */
   _scrollEndDelay: number;
+  /** The scroll observer holds the pin while a finger rests on the viewport. */
+  _isTouching?: () => boolean;
   _onFollow: ((on: boolean, reason: FollowEndReason) => void) | null;
   _diag: ((type: string, data: Record<string, unknown>) => void) | null;
 };
@@ -226,6 +228,13 @@ export const createVirtualStore = (
 
   const isFollowing = () => opts._followEnd && _following;
 
+  const willPin = () =>
+    _pinRequested &&
+    isFollowing() &&
+    !opts._isTouching?.() &&
+    !shouldDefer() &&
+    _scrollMode !== SCROLL_BY_MANUAL_SCROLL;
+
   const requestPin = () => {
     if (isFollowing()) {
       _pinRequested = true;
@@ -263,20 +272,13 @@ export const createVirtualStore = (
       }
       let startIndex: number;
       let endIndex: number;
-      if (
-        isFollowing() &&
-        !shouldDefer() &&
-        _scrollMode !== SCROLL_BY_MANUAL_SCROLL
-      ) {
-        // The end is pinned to the end of the viewport in the effect of this render.
-        // Cover the current position too, in case the pin has to wait (e.g. for a finger to leave).
+      if (willPin()) {
+        // The layout effect will jump straight to the end before paint. Only its
+        // destination needs measuring, regardless of the distance from the viewport.
         const total = getTotalSize();
-        let startOffset = min(getVisibleOffset(), total - viewportSize);
-        if (!isEstimating()) {
-          startOffset -= max(0, bufferSize);
-        }
+        const buffer = isEstimating() ? 0 : max(0, bufferSize);
         [startIndex, endIndex] = _prevRange = getRange(
-          max(0, startOffset),
+          max(0, total - viewportSize - buffer),
           max(0, total),
         );
       } else if (_flushedJump) {
@@ -291,10 +293,10 @@ export const createVirtualStore = (
         if (!isEstimating()) {
           bufferSize = max(0, bufferSize);
 
-          if (_scrollDirection !== SCROLL_DOWN) {
+          if (isFollowing() || _scrollDirection !== SCROLL_DOWN) {
             startOffset -= bufferSize;
           }
-          if (_scrollDirection !== SCROLL_UP) {
+          if (isFollowing() || _scrollDirection !== SCROLL_UP) {
             endOffset += bufferSize;
           }
         }
@@ -338,12 +340,7 @@ export const createVirtualStore = (
     },
     _opts: opts,
     _flushJump: (canPin = true) => {
-      if (
-        _pinRequested &&
-        canPin &&
-        !shouldDefer() &&
-        _scrollMode !== SCROLL_BY_MANUAL_SCROLL
-      ) {
+      if (canPin && willPin()) {
         // The absolute position of the end replaces any relative jump
         _pinRequested = false;
         jump = 0;

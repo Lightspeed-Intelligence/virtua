@@ -609,6 +609,90 @@ describe("deferDuring gesture (iOS WebKit)", () => {
     // Items are not tappable while the virtualizer thinks it is scrolling
     expect(container.style.pointerEvents).not.toBe("none");
   });
+
+  // Reading older messages: a fling reaches the start, which loads an older page
+  const reachStart = async (
+    viewport: HTMLElement,
+    handle: React.RefObject<VirtualizerHandle | null>,
+    liftFinger: boolean,
+  ) => {
+    viewport.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    viewport.dispatchEvent(new Event("touchmove", { bubbles: true }));
+    viewport.scrollTop -= 300;
+    await frames(2);
+    if (liftFinger) {
+      viewport.dispatchEvent(new Event("touchend", { bubbles: true }));
+    }
+    viewport.scrollTop = 0;
+    await frames(1);
+    expect(handle.current!.isUserScrolling).toBe(true);
+  };
+  const rowTop = (
+    viewport: HTMLElement,
+    container: HTMLElement,
+    name: string,
+  ) =>
+    (Array.from(container.children) as HTMLElement[])
+      .find((el) => el.textContent === name)!
+      .getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+
+  it("shows a page prepended at the start soon after a fling lands there, without waiting for the whole scroll end delay", async () => {
+    let heights = range(40, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(<Chat heights={heights} handle={handle} />);
+    const { viewport, container } = await getVirtualizer(root);
+    await settle(viewport, heights);
+    viewport.scrollTop = 1200;
+    await delay(600);
+    await reachStart(viewport, handle, true);
+
+    // The page arrives while the momentum settles at the start: drawn above the viewport, where it cannot be scrolled to
+    const start = performance.now();
+    heights = [...range(10, () => 60), ...heights];
+    flushSync(() =>
+      rerender(root, <Chat heights={heights} handle={handle} shift />),
+    );
+    expect(handle.current!.pendingJump).toBeGreaterThan(0);
+    await expect
+      .poll(
+        () =>
+          handle.current!.pendingJump === 0 && !handle.current!.isUserScrolling,
+        { interval: 10, timeout: 3000 },
+      )
+      .toBe(true);
+    // The scroll end delay is 400ms
+    expect(performance.now() - start).toBeLessThan(250);
+    // The message read before the page arrived stays at the top, and the page is above it
+    await frames(2);
+    expect(
+      Math.abs(rowTop(viewport, container, "message-10")),
+    ).toBeLessThanOrEqual(1);
+    expect(viewport.scrollTop).toBeGreaterThan(500);
+  });
+
+  it("keeps a page prepended at the start waiting while the finger rests there", async () => {
+    let heights = range(40, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(<Chat heights={heights} handle={handle} />);
+    const { viewport } = await getVirtualizer(root);
+    await settle(viewport, heights);
+    viewport.scrollTop = 1200;
+    await delay(600);
+    await reachStart(viewport, handle, false);
+
+    heights = [...range(10, () => 60), ...heights];
+    flushSync(() =>
+      rerender(root, <Chat heights={heights} handle={handle} shift />),
+    );
+    expect(handle.current!.pendingJump).toBeGreaterThan(0);
+    // A write under a resting finger is reverted in iOS WebKit: nothing is applied until it lifts
+    await delay(600);
+    expect(handle.current!.pendingJump).toBeGreaterThan(0);
+    viewport.dispatchEvent(new Event("touchend", { bubbles: true }));
+    await expect
+      .poll(() => handle.current!.pendingJump, { timeout: 3000 })
+      .toBe(0);
+  });
 });
 
 describe("smooth scrollToEnd", () => {

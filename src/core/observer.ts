@@ -301,12 +301,16 @@ export const createScrollObserver = (
       (opts._deferOnGesture &&
         !touching &&
         !wheeling &&
-        store.$isFollowing() &&
         store.$isUserScrolling() &&
-        (bouncingAtEnd || getMaxScrollOffset() - offset <= 1))
+        ((store.$isFollowing() &&
+          (bouncingAtEnd || getMaxScrollOffset() - offset <= 1)) ||
+          // Back at the start after the bounce, the items prepended meanwhile wait drawn above the viewport,
+          // where they cannot be scrolled to until the scroll ends. Not while the offset is still past the start:
+          // a write there would stop the bounce.
+          (offset >= 0 && offset < 1)))
     ) {
-      // A smooth scrollToEnd arrived, or a user scroll reached the end with no finger on it: no momentum is left to break, only the bounce.
-      // Wait for the quiet frames only, not to keep the end that grows meanwhile unpinned for the whole delay.
+      // A smooth scrollToEnd arrived, or a user scroll reached an edge with no finger on it: no momentum is left to break, only the bounce.
+      // Wait for the quiet frames only, not to keep the end that grows meanwhile unpinned, or the items above unreachable, for the whole delay.
       scheduleScrollEnd(0);
     } else {
       scheduleScrollEnd();

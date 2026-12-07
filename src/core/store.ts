@@ -132,6 +132,7 @@ export type VirtualStore = {
   $getPendingJump(): number;
   $isUserScrolling(): boolean;
   $isManualScrolling(): boolean;
+  $isShifting(): boolean;
   $isFollowing(): boolean;
   _setFollowing(on: boolean, reason: FollowEndReason): void;
   _opts: StoreOptions;
@@ -322,6 +323,7 @@ export const createVirtualStore = (
     $getPendingJump: () => pendingJump,
     $isUserScrolling: () => _userScrolling,
     $isManualScrolling: () => _scrollMode === SCROLL_BY_MANUAL_SCROLL,
+    $isShifting: () => _scrollMode === SCROLL_BY_SHIFT,
     $isFollowing: isFollowing,
     _setFollowing: (on, reason) => {
       if (_following !== on) {

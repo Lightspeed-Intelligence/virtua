@@ -24,6 +24,7 @@ const Chat = ({
   deferDuring = "gesture",
   onFollowEndChange,
   startMargin,
+  shift,
 }: {
   heights: number[];
   handle?: React.Ref<VirtualizerHandle>;
@@ -31,12 +32,14 @@ const Chat = ({
   deferDuring?: "scrolling" | "gesture";
   onFollowEndChange?: (on: boolean, reason: string) => void;
   startMargin?: number;
+  shift?: boolean;
 }) => (
   <div style={{ height: VIEWPORT, overflowY: "auto" }}>
     {startMargin ? <div style={{ height: startMargin }} /> : null}
     <Virtualizer
       ref={handle}
       data={heights}
+      shift={shift}
       followEnd={followEnd}
       deferDuring={deferDuring}
       scrollEndDelay={400}
@@ -489,7 +492,7 @@ describe("deferDuring gesture (iOS WebKit)", () => {
       .toBe(0);
   });
 
-  it("does not defer a programmatic scroll with deferDuring gesture", async () => {
+  it("does not defer a scroll written through the handle with deferDuring gesture", async () => {
     const heights = range(60, () => 60);
     const handle = createRef<VirtualizerHandle>();
     const root = render(
@@ -497,20 +500,170 @@ describe("deferDuring gesture (iOS WebKit)", () => {
     );
     const { viewport } = await getVirtualizer(root);
     await settle(viewport, heights);
-    viewport.scrollTop = 1200;
+    handle.current!.scrollTo(1200);
     await delay(600);
+    handle.current!.scrollBy(-100);
+    // An imperative scroll keeps scrolling to its target until the items around it are measured
+    await delay(600);
+    const before = viewport.scrollTop;
+    expect(handle.current!.isUserScrolling).toBe(false);
+    heights[16]! += 50;
+    rerender(
+      root,
+      <Chat heights={[...heights]} handle={handle} followEnd={false} />,
+    );
+    // Compensated at once, not deferred
+    let maxPending = 0;
+    for (let i = 0; i < 4; i++) {
+      await nextFrame();
+      maxPending = Math.max(maxPending, handle.current!.pendingJump);
+    }
+    expect(maxPending).toBe(0);
+    expect(Math.abs(viewport.scrollTop - before - 50)).toBeLessThanOrEqual(1);
+  });
+
+  it("takes a native scroll it did not write for the user's, like a drag that starts on an iframe", async () => {
+    const heights = range(60, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(
+      <Chat heights={heights} handle={handle} followEnd={false} />,
+    );
+    const { viewport } = await getVirtualizer(root);
+    await settle(viewport, heights);
+    handle.current!.scrollTo(1200);
+    await delay(600);
+    // The touch events of a drag on an iframe go to the iframe's document
     viewport.scrollTop -= 100;
     await frames(2);
+    expect(handle.current!.isUserScrolling).toBe(true);
     const before = viewport.scrollTop;
     heights[16]! += 50;
     rerender(
       root,
       <Chat heights={[...heights]} handle={handle} followEnd={false} />,
     );
-    await frames(2);
-    expect(handle.current!.pendingJump).toBe(0);
-    // Compensated at once
+    // Deferred not to stop its momentum, and applied at scroll end
+    await expect.poll(() => handle.current!.pendingJump).toBe(50);
+    expect(viewport.scrollTop).toBe(before);
+    await expect
+      .poll(() => handle.current!.pendingJump, { timeout: 3000 })
+      .toBe(0);
     expect(Math.abs(viewport.scrollTop - before - 50)).toBeLessThanOrEqual(1);
+  });
+
+  it("ends shifting after a shift applied while nobody scrolls, so later resizes keep the reading position", async () => {
+    let heights = range(40, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(<Chat heights={heights} handle={handle} />);
+    const { viewport, container } = await getVirtualizer(root);
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+
+    // Read older messages
+    viewport.dispatchEvent(
+      new WheelEvent("wheel", { deltaY: -300, bubbles: true }),
+    );
+    viewport.scrollTop -= 600;
+    await expect.poll(() => handle.current!.isFollowingEnd).toBe(false);
+    await delay(1200);
+
+    // An older page arrives while nobody scrolls
+    heights = [...range(10, () => 60), ...heights];
+    rerender(root, <Chat heights={heights} handle={handle} shift />);
+    await delay(1200);
+
+    const anchor = () => {
+      const top = viewport.getBoundingClientRect().top;
+      const row = (Array.from(container.children) as HTMLElement[]).find(
+        (el) => el.getBoundingClientRect().bottom > top + 1,
+      )!;
+      return [row.textContent, row.getBoundingClientRect().top] as const;
+    };
+    const [name, top] = anchor();
+    // A visible message below the one being read grows (expanded, translated, an image loaded)
+    const below = Number(name!.split("-")[1]) + 2;
+    for (let i = 0; i < 10; i++) {
+      heights[below]! += 10;
+      rerender(root, <Chat heights={[...heights]} handle={handle} shift />);
+      await frames(2);
+    }
+    await delay(600);
+    const [nameAfter, topAfter] = anchor();
+    expect(nameAfter).toBe(name);
+    expect(Math.abs(topAfter - top)).toBeLessThanOrEqual(1);
+  });
+
+  it("does not leave a short list scrolling after a shift", async () => {
+    let heights = range(2, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(
+      <Chat heights={heights} handle={handle} followEnd={false} />,
+    );
+    const { container } = await getVirtualizer(root);
+    await delay(600);
+    heights = [60, ...heights];
+    rerender(
+      root,
+      <Chat heights={heights} handle={handle} followEnd={false} shift />,
+    );
+    await delay(1200);
+    // Items are not tappable while the virtualizer thinks it is scrolling
+    expect(container.style.pointerEvents).not.toBe("none");
+  });
+});
+
+describe("smooth scrollToEnd", () => {
+  it("is not stopped by a resize on the way, and pins soon after it arrives", async () => {
+    const heights = range(80, () => 60);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(<Chat heights={heights} handle={handle} />);
+    const { viewport, container } = await getVirtualizer(root);
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+    viewport.dispatchEvent(
+      new WheelEvent("wheel", { deltaY: -300, bubbles: true }),
+    );
+    viewport.scrollTop -= 1500;
+    await expect.poll(() => handle.current!.isFollowingEnd).toBe(false);
+    await delay(1200);
+
+    handle.current!.scrollToEnd({ smooth: true });
+    await delay(60);
+    // An item above the viewport grows on the way (an image loads)
+    const first = Number(
+      (container.firstElementChild as HTMLElement).textContent!.split("-")[1],
+    );
+    heights[first]! += 100;
+    rerender(root, <Chat heights={[...heights]} handle={handle} />);
+
+    // While the end grows, the list never stands still short of it: neither stopped on the way by the resize,
+    // nor waiting at the old end for the scroll end delay (400ms) before pinning
+    let lastTop = viewport.scrollTop;
+    let lastMoveAt = performance.now();
+    let longestStall = 0;
+    let atEndSince = 0;
+    const start = performance.now();
+    while (performance.now() - start < 3000) {
+      await afterPaint();
+      const now = performance.now();
+      const gap =
+        viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+      if (Math.abs(viewport.scrollTop - lastTop) >= 1) {
+        lastTop = viewport.scrollTop;
+        lastMoveAt = now;
+      } else if (gap > 1) {
+        longestStall = Math.max(longestStall, now - lastMoveAt);
+      }
+      if (gap <= 1) {
+        atEndSince ||= now;
+        if (now - atEndSince > 300) break;
+      } else {
+        atEndSince = 0;
+      }
+      heights[heights.length - 1]! += 2;
+      rerender(root, <Chat heights={[...heights]} handle={handle} />);
+    }
+    expect(atEndSince).toBeGreaterThan(0);
+    expect(longestStall).toBeLessThan(150);
+    expect(handle.current!.isFollowingEnd).toBe(true);
   });
 });
 

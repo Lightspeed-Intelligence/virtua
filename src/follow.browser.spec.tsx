@@ -696,6 +696,38 @@ describe("deferDuring gesture (iOS WebKit)", () => {
 });
 
 describe("smooth scrollToEnd", () => {
+  it("keeps the mounted range bounded when returning from distant history", async () => {
+    const rowHeight = 60;
+    const heights = range(200, () => rowHeight);
+    const handle = createRef<VirtualizerHandle>();
+    const root = render(<Chat heights={heights} handle={handle} />);
+    const { viewport, container } = await getVirtualizer(root);
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+    viewport.scrollTop = 0;
+    await expect.poll(() => handle.current!.isFollowingEnd).toBe(false);
+    await expect.poll(() => handle.current!.isUserScrolling).toBe(false);
+
+    let peak = container.childElementCount;
+    const observer = new MutationObserver(() => {
+      peak = Math.max(peak, container.childElementCount);
+    });
+    observer.observe(container, { childList: true });
+    try {
+      handle.current!.scrollToEnd({ smooth: true });
+      await expect
+        .poll(
+          () =>
+            viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop,
+        )
+        .toBeLessThanOrEqual(1);
+      expect(handle.current!.isFollowingEnd).toBe(true);
+      // Allow room on both sides of the viewport while traversing the history.
+      expect(peak).toBeLessThanOrEqual(3 * Math.ceil(VIEWPORT / rowHeight));
+    } finally {
+      observer.disconnect();
+    }
+  });
+
   it("is not stopped by a resize on the way, and pins soon after it arrives", async () => {
     const heights = range(80, () => 60);
     const handle = createRef<VirtualizerHandle>();

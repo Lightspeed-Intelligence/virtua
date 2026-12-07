@@ -236,9 +236,10 @@ export const createVirtualStore = (
     if (j) {
       if (
         shouldDefer() ||
-        // Before imperative smooth scrolling, we measure all items which may be visible during scrolling.
-        // However, especially in Firefox, there are rare cases where items resize while scrolling, which can stop smooth scrolling.
-        (_frozenRange && _scrollMode === SCROLL_BY_MANUAL_SCROLL)
+        // A resize correction would interrupt a smooth scroll. scrollToIndex measures a frozen range;
+        // scrollToEnd keeps the viewport virtualized and pins the measured end after the animation.
+        (_scrollMode === SCROLL_BY_MANUAL_SCROLL &&
+          (_frozenRange || isFollowing()))
       ) {
         pendingJump += j;
         opts._diag && opts._diag("defer", { jump: j, pending: pendingJump });

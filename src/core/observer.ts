@@ -535,11 +535,7 @@ export const createScrollObserver = (
       const from = getScrollOffset();
       const to = getMaxScrollOffset();
       if (smooth && abs(to - from) >= 1) {
-        // Defer resize jumps during the animation like in a smooth scrollToIndex: a write would stop it. The pin at its end replaces them.
-        store.$update(
-          ACTION_BEFORE_MANUAL_SMOOTH_SCROLL,
-          to - store.$getStartSpacerSize(),
-        );
+        // The DOM already supplies the end offset. Only scrollToIndex needs to mount and measure its destination.
         store.$update(ACTION_MANUAL_SCROLL);
         smoothEndTarget = to;
         scrollTo(to, true);

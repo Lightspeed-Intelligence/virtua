@@ -48,6 +48,9 @@ export const createResizeObserver = (cb: ResizeObserverCallback) => {
 const STALE_TOUCH_MS = 3000;
 // Scroll events within this time after a wheel, a touch, a scrollbar drag or a scroll key belong to the user's scroll
 const USER_INPUT_MS = 1000;
+// Scroll events with no user input within this time after the window or the visual viewport resized
+// (a soft keyboard, the URL bar, a rotation) are the browser moving or clamping the offset for the new layout
+const LAYOUT_SCROLL_MS = 1000;
 const SCROLL_KEYS = [
   "ArrowUp",
   "ArrowDown",
@@ -73,6 +76,7 @@ export const createScrollObserver = (
   let lastScrollTime = 0;
   let lastTouchTime = 0;
   let lastInputTime = 0;
+  let lastLayoutTime = -LAYOUT_SCROLL_MS;
   let pointerDown = false;
   let wheeling = false;
   let touching = false;
@@ -253,17 +257,24 @@ export const createScrollObserver = (
       stillMomentumScrolling = true;
     }
 
-    const isUserGesture =
+    const hasUserInput =
       touching ||
       justTouchEnded ||
       wheeling ||
       pointerDown ||
-      lastScrollTime - lastInputTime < USER_INPUT_MS ||
+      lastScrollTime - lastInputTime < USER_INPUT_MS;
+    // The browser moved or clamped the offset for a new layout. In Android Chrome, opening the soft keyboard from an input
+    // outside the list resizes the window and moves the list up by a few pixels, with no input on it.
+    const isLayoutScroll =
+      !hasUserInput && lastScrollTime - lastLayoutTime < LAYOUT_SCROLL_MS;
+    const isUserGesture =
+      hasUserInput ||
       // A drag that starts on an iframe (another document) reports no input here, but its momentum is stopped by a write all the same.
       // So in iOS WebKit, a native scroll we did not write is taken as the user's, unless it is the browser clamping the offset at the end.
       // Positions should be written through the handle, which is not taken for the user's.
       (opts._deferOnGesture &&
         isIOSWebKit() &&
+        !isLayoutScroll &&
         !store.$isManualScrolling() &&
         getMaxScrollOffset() - offset > 1);
 
@@ -272,6 +283,7 @@ export const createScrollObserver = (
     }
 
     // Decide following before the store renders the range for this offset
+    let repin = false;
     if (opts._followEnd && !store.$isManualScrolling()) {
       if (!touching && offset > getMaxScrollOffset()) {
         bouncingAtEnd = true;
@@ -286,7 +298,12 @@ export const createScrollObserver = (
         // Coming back from past the end is not a scroll up, even if the end has grown past the offset meanwhile
         !bouncingAtEnd
       ) {
-        store._setFollowing(false, isUserGesture ? "gesture" : "native");
+        if (isLayoutScroll) {
+          // Nobody scrolled up: keep following and pin the end again
+          repin = true;
+        } else {
+          store._setFollowing(false, isUserGesture ? "gesture" : "native");
+        }
       }
     }
 
@@ -294,6 +311,9 @@ export const createScrollObserver = (
       store.$update(ACTION_START_OFFSET_CHANGE, getStartOffset());
     }
     store.$update(ACTION_SCROLL, offset);
+    if (repin) {
+      store.$update(ACTION_PIN);
+    }
 
     if (
       (smoothEndTarget != null &&
@@ -423,6 +443,10 @@ export const createScrollObserver = (
       lastInputTime = now();
     }
   };
+  const onLayoutResize = () => {
+    lastLayoutTime = now();
+  };
+  const visualViewport = win && win.visualViewport;
 
   viewport.addEventListener("scroll", onScroll);
   viewport.addEventListener("wheel", onWheel, { passive: true });
@@ -437,7 +461,13 @@ export const createScrollObserver = (
     win.addEventListener("pagehide", onHide);
     win.addEventListener("pointerup", onPointerUp, { passive: true });
     win.addEventListener("pointercancel", onPointerUp, { passive: true });
+    win.addEventListener("resize", onLayoutResize, { passive: true });
     doc.addEventListener("visibilitychange", onHide);
+  }
+  if (visualViewport) {
+    visualViewport.addEventListener("resize", onLayoutResize, {
+      passive: true,
+    });
   }
 
   lastOffset = getScrollOffset();
@@ -458,7 +488,11 @@ export const createScrollObserver = (
         win.removeEventListener("pagehide", onHide);
         win.removeEventListener("pointerup", onPointerUp);
         win.removeEventListener("pointercancel", onPointerUp);
+        win.removeEventListener("resize", onLayoutResize);
         doc.removeEventListener("visibilitychange", onHide);
+      }
+      if (visualViewport) {
+        visualViewport.removeEventListener("resize", onLayoutResize);
       }
       cancelScrollEnd();
     },

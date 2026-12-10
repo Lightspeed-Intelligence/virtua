@@ -3,19 +3,19 @@
     "name": "Total",
     "path": "lib/index.js",
     "import": "*",
-    "limit": "10.5 kB"
+    "limit": "10.6 kB"
   },
   {
     "name": "VList",
     "path": "lib/index.js",
     "import": "{ VList }",
-    "limit": "5.3 kB"
+    "limit": "5.4 kB"
   },
   {
     "name": "Virtualizer",
     "path": "lib/index.js",
     "import": "{ Virtualizer }",
-    "limit": "5.2 kB"
+    "limit": "5.3 kB"
   },
   {
     "name": "WindowVirtualizer",

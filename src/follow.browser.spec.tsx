@@ -6,13 +6,18 @@ import { Virtualizer, type VirtualizerHandle } from "./react/index.js";
 import { cleanupScroll, getVirtualizer } from "../spec/browser/index.js";
 import { delay, nextFrame, range } from "../spec/utils.js";
 
-// The deferral of jumps applies to iOS WebKit only, so the tests that check it pretend to be one
+// The deferral of jumps applies to iOS WebKit only, so the tests that check it pretend to be one.
+// A test can pretend to be another browser by setting env.ios to false.
+const env = vi.hoisted(() => ({ ios: true }));
 vi.mock("./core/environment.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./core/environment.js")>();
-  return { ...actual, isIOSWebKit: () => true };
+  return { ...actual, isIOSWebKit: () => env.ios };
 });
 
-afterEach(cleanupScroll);
+afterEach(() => {
+  env.ios = true;
+  cleanupScroll();
+});
 
 const VIEWPORT = 400;
 
@@ -228,6 +233,93 @@ describe("followEnd", () => {
       await frames(2);
     }
     expect(Math.abs(viewport.scrollTop - reading)).toBeLessThanOrEqual(1);
+  });
+
+  // Android Chrome: opening the soft keyboard from an input outside the list resizes the window, and the browser
+  // moves the list up by a few pixels with no input on it
+  it.each([
+    ["Android Chrome", "window", false],
+    ["Android Chrome", "visual viewport", false],
+    ["iOS WebKit", "visual viewport", true],
+  ] as const)(
+    "%s: keeps following when the %s resizes and the browser moves the list up",
+    async (_browser, resized, ios) => {
+      env.ios = ios;
+      const heights = range(30, () => 60);
+      const changes: [boolean, string][] = [];
+      const onChange = (on: boolean, reason: string) =>
+        changes.push([on, reason]);
+      const handle = createRef<VirtualizerHandle>();
+      const root = render(
+        <Chat heights={heights} handle={handle} onFollowEndChange={onChange} />,
+      );
+      const { viewport, container } = await getVirtualizer(root);
+      await settle(viewport, heights);
+      await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+
+      (resized === "window" ? window : window.visualViewport!).dispatchEvent(
+        new Event("resize"),
+      );
+      viewport.scrollTop -= 24;
+      await expect
+        .poll(() => Math.abs(gapAtEnd(viewport, container)))
+        .toBeLessThanOrEqual(1);
+      expect(handle.current!.isFollowingEnd).toBe(true);
+      expect(handle.current!.isUserScrolling).toBe(false);
+      expect(changes.filter(([on]) => !on)).toEqual([]);
+
+      // and keeps following while the end grows
+      heights[heights.length - 1]! += 200;
+      rerender(
+        root,
+        <Chat
+          heights={[...heights]}
+          handle={handle}
+          onFollowEndChange={onChange}
+        />,
+      );
+      await expect
+        .poll(() => Math.abs(gapAtEnd(viewport, container)))
+        .toBeLessThanOrEqual(1);
+    },
+  );
+
+  it("stops following on a native scroll up with no layout change, outside iOS WebKit", async () => {
+    env.ios = false;
+    const heights = range(30, () => 60);
+    const changes: [boolean, string][] = [];
+    const onChange = (on: boolean, reason: string) =>
+      changes.push([on, reason]);
+    const root = render(
+      <Chat heights={heights} onFollowEndChange={onChange} />,
+    );
+    const { viewport, container } = await getVirtualizer(root);
+    await settle(viewport, heights);
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+
+    viewport.scrollTop -= 300;
+    await frames(3);
+    expect(changes.at(-1)).toEqual([false, "native"]);
+  });
+
+  it("stops following when the user scrolls up right after a resize", async () => {
+    env.ios = false;
+    const heights = range(30, () => 60);
+    const changes: [boolean, string][] = [];
+    const onChange = (on: boolean, reason: string) =>
+      changes.push([on, reason]);
+    const root = render(
+      <Chat heights={heights} onFollowEndChange={onChange} />,
+    );
+    const { viewport, container } = await getVirtualizer(root);
+    await settle(viewport, heights);
+    await expect.poll(() => gapAtEnd(viewport, container)).toBe(0);
+
+    window.dispatchEvent(new Event("resize"));
+    viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: -300 }));
+    viewport.scrollTop -= 300;
+    await frames(3);
+    expect(changes.at(-1)).toEqual([false, "gesture"]);
   });
 
   it("follows again from scrollToEnd", async () => {
